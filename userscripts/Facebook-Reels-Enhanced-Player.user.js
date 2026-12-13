@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Facebook Reels - Enhanced Player
 // @namespace    steffen.facebook.reels
-// @version      1.6.1
+// @version      1.6.2
 // @description  Auto unmute, fullscreen, volume preservation and enhanced player controls.
 // @match        https://facebook.com/*
 // @match        https://*.facebook.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     // USER SETTINGS
-    const VOLUME_STEP = 0.10;
+    const VOLUME_STEP = 0.05;
     const CLICK_DELAY = 150;
     const CHECK_INTERVAL = 300;
     const OVERLAY_DURATION = 900;
