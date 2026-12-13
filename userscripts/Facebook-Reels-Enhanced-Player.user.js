@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Facebook Reels - Enhanced Player
 // @namespace    steffen.facebook.reels
-// @version      1.6.2
-// @description  Auto unmute, fullscreen, volume preservation and enhanced player controls.
+// @version      1.7.0
+// @description  Auto unmute, fullscreen, volume preservation and optional native quality selection.
 // @match        https://facebook.com/*
 // @match        https://*.facebook.com/*
 // @run-at       document-start
@@ -14,6 +14,7 @@
     'use strict';
 
     // USER SETTINGS
+    const AUTO_MAX_QUALITY = true;
     const VOLUME_STEP = 0.05;
     const CLICK_DELAY = 150;
     const CHECK_INTERVAL = 300;
@@ -507,6 +508,183 @@
         showVolume(video, desired);
     }, { capture: true, passive: false });
 
+
+    // AUTO MAX QUALITY (native player controls only).
+    // Facebook does not expose a public quality API for every Reel.
+    // Never replace the media source or interfere with adaptive streaming.
+    const qualityAttempts = new WeakMap();
+    const QUALITY_CONTROL = /^(?:(?:change|select|adjust)\s+)?(?:video\s+|playback\s+)?quality(?:\s*[:\-–]\s*.*)?$|^(?:endre\s+|velg\s+)?(?:video(?:ens)?\s*|avspillings)?kvalitet(?:\s*[:\-–]\s*.*)?$/i;
+    const VIDEO_SETTINGS = /^(?:video settings|playback settings|videoinnstillinger|avspillingsinnstillinger)$/i;
+    const QUALITY_OPTIONS = 'button,[role="button"],[role="menuitem"],[role="menuitemradio"],[role="option"],[role="radio"]';
+    const QUALITY_MENUS = '[role="menu"],[role="listbox"],[role="dialog"],[role="radiogroup"]';
+    let qualityBusy = false;
+    let qualityInteraction = 0;
+    let lastQualityInteraction = -Infinity;
+
+    for (const eventName of ['pointerdown', 'keydown', 'wheel']) {
+        window.addEventListener(eventName, event => {
+            if (event.isTrusted) {
+                qualityInteraction++;
+                lastQualityInteraction = performance.now();
+            }
+        }, { capture: true, passive: true });
+    }
+
+    function qualityLabels(element) {
+        return [
+            element.getAttribute('aria-label'),
+            element.getAttribute('title'),
+            element.textContent
+        ].filter(Boolean).map(text => text.trim().replace(/\s+/g, ' '));
+    }
+
+    function qualityRank(label) {
+        label = label.trim().replace(/\s+/g, ' ');
+        const resolution = label.match(/^(?:quality\s*[:\-]\s*)?(\d{3,4})p(?:\s*(?:60|50|30|25|24)(?:fps)?)?(?:\s*(?:HD|HDR|FHD|UHD))?$/i);
+        if (resolution) return Number(resolution[1]);
+        const dimensions = label.match(/^(\d{3,4})\s*[x×]\s*(\d{3,4})$/i);
+        if (dimensions) return Math.min(Number(dimensions[1]), Number(dimensions[2]));
+        if (/^(?:8K)$/i.test(label)) return 4320;
+        if (/^(?:4K|UHD|Ultra HD)$/i.test(label)) return 2160;
+        if (/^(?:2K|QHD)$/i.test(label)) return 1440;
+        if (/^(?:Full HD|FHD)$/i.test(label)) return 1080;
+        if (/^(?:HD|High Definition|HD if available|HD hvis tilgjengelig)$/i.test(label)) return 720;
+        if (/^(?:SD|Standard Definition)$/i.test(label)) return 480;
+        return 0;
+    }
+
+    function enabledQualityControl(element) {
+        return isVisible(element) &&
+            !element.matches(':disabled,[aria-disabled="true"]') &&
+            !element.closest('.sfr-fs-ui');
+    }
+
+    function highestQualityOption(root) {
+        const ranked = [...root.querySelectorAll(QUALITY_OPTIONS)]
+            .filter(enabledQualityControl)
+            .map(element => ({
+                element,
+                rank: Math.max(0, ...qualityLabels(element).map(qualityRank))
+            }))
+            .filter(item => item.rank > 0)
+            .sort((a, b) => b.rank - a.rank);
+        return ranked[0]?.element || null;
+    }
+
+    function findPlayerQualityControl(video) {
+        // Search only within the current player's ancestors, not the feed.
+        let root = video.parentElement;
+        for (let depth = 0; root && root !== document.body && depth < 9; depth++, root = root.parentElement) {
+            const videos = [...root.querySelectorAll('video')].filter(v => visibleArea(v) > 10000);
+            if (videos.length !== 1 || videos[0] !== video) break;
+            const controls = [...root.querySelectorAll(QUALITY_OPTIONS)].filter(enabledQualityControl);
+            const explicit = controls.filter(el => qualityLabels(el).some(label => QUALITY_CONTROL.test(label)));
+            if (explicit.length === 1) return { button: explicit[0], root, settings: false };
+            if (explicit.length > 1) return null;
+            const settings = controls.filter(el => qualityLabels(el).some(label => VIDEO_SETTINGS.test(label)));
+            if (settings.length === 1) return { button: settings[0], root, settings: true };
+            if (settings.length > 1) return null;
+        }
+        return null;
+    }
+
+    const waitForQualityMenu = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    function visibleQualityMenus() {
+        return [...document.querySelectorAll(QUALITY_MENUS)].filter(isVisible);
+    }
+
+    function newQualityMenu(before, button, root) {
+        const controlledId = button.getAttribute('aria-controls');
+        const controlled = controlledId && document.getElementById(controlledId);
+        if (controlled && isVisible(controlled)) return controlled;
+        const fresh = visibleQualityMenus().filter(el => !before.includes(el));
+        // Nested menu containers are common; use the outermost new container.
+        const outer = fresh.filter(el => !fresh.some(other => other !== el && other.contains(el)));
+        if (outer.length === 1) return outer[0];
+        // Some native controls render their menu directly inside the player.
+        if (outer.length === 0 && button.getAttribute('aria-expanded') === 'true') return root;
+        return null;
+    }
+
+    async function checkQuality() {
+        if (!AUTO_MAX_QUALITY || qualityBusy || !isReelsPage() ||
+            document.hidden || document.fullscreenElement ||
+            performance.now() - lastQualityInteraction < 750) return;
+        const video = getActiveVideo();
+        if (!video || !video.currentSrc) return;
+        const key = location.pathname + '|' + video.currentSrc;
+        const previous = qualityAttempts.get(video);
+        if (previous?.key === key && (previous.done || previous.count >= 8)) return;
+        const state = { key, count: previous?.key === key ? previous.count + 1 : 1, done: false };
+        qualityAttempts.set(video, state);
+
+        // Do not touch a menu already opened by the user.
+        if (visibleQualityMenus().length) return;
+        const control = findPlayerQualityControl(video);
+        if (!control || control.button.getAttribute('aria-expanded') === 'true') return;
+
+        const interaction = qualityInteraction;
+        const valid = () => qualityInteraction === interaction &&
+            isReelsPage() && !document.hidden && !document.fullscreenElement &&
+            video.isConnected && getActiveVideo() === video &&
+            location.pathname + '|' + video.currentSrc === key;
+
+        qualityBusy = true;
+        let opened = control.button;
+        try {
+            let before = visibleQualityMenus();
+            opened.click();
+            let menu = null;
+            for (let i = 0; i < 5 && valid(); i++) {
+                await waitForQualityMenu(100);
+                if (!valid()) return;
+                menu = newQualityMenu(before, opened, control.root);
+                if (menu) break;
+            }
+            if (!menu || !valid()) return;
+
+            let best = highestQualityOption(menu);
+            if (!best && control.settings) {
+                const quality = [...menu.querySelectorAll(QUALITY_OPTIONS)]
+                    .filter(enabledQualityControl)
+                    .filter(el => qualityLabels(el).some(label => QUALITY_CONTROL.test(label)));
+                if (quality.length !== 1) return;
+                before = visibleQualityMenus();
+                quality[0].click();
+                for (let i = 0; i < 5 && valid(); i++) {
+                    await waitForQualityMenu(100);
+                    if (!valid()) return;
+                    const next = newQualityMenu(before, quality[0], menu);
+                    best = highestQualityOption(next || menu);
+                    if (best) break;
+                }
+            }
+
+            if (!best || !valid()) return;
+            state.done = true;
+            const selected = best.matches('[aria-checked="true"],[aria-selected="true"],[aria-pressed="true"]');
+            if (!selected) {
+                const volume = getDesiredVolume(video);
+                best.click();
+                // Keep an existing manual volume if native quality selection resets it.
+                if (video.isConnected && location.pathname + '|' + video.currentSrc === key) {
+                    restoreVolume(video, volume);
+                }
+            }
+        } catch (error) {
+            // Optional feature: native playback must continue even if the UI changes.
+            console.debug('Reels auto quality:', error);
+        } finally {
+            if (valid() && opened.isConnected &&
+                opened.getAttribute('aria-expanded') === 'true') {
+                opened.click();
+            }
+            qualityBusy = false;
+        }
+    }
+
+    setInterval(checkQuality, 1800);
     setInterval(checkAudio, CHECK_INTERVAL);
     checkAudio();
 })();
